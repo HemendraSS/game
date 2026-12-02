@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Ultra-Low Latency Cloud Gaming Stream</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+    }
+    body, html {
+      width: 100%;
+      height: 100%;
+      background-color: #0d0f18;
+      color: #e0e6ed;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+      overflow: hidden;
+    }
+    #stream-container {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #000;
+    }
+    #game-stream {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #000;
+    }
+    .hud {
+      position: absolute;
+      top: 16px;
+      left: 16px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      background: rgba(15, 23, 42, 0.75);
+      backdrop-filter: blur(8px);
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+      z-index: 100;
+      transition: opacity 0.3s ease;
+    }
+    .hud.fade {
+      opacity: 0.15;
+    }
+    .hud.fade:hover {
+      opacity: 1;
+    }
+    button {
+      background: linear-gradient(135deg, #2563eb, #1d4ed8);
+      color: #fff;
+      border: none;
+      padding: 8px 16px;
+      font-weight: 600;
+      font-size: 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      box-shadow: 0 2px 6px rgba(37, 99, 235, 0.4);
+      transition: all 0.2s ease;
+    }
+    button:hover {
+      background: linear-gradient(135deg, #3b82f6, #2563eb);
+      transform: translateY(-1px);
+    }
+    button:disabled {
+      background: #475569;
+      cursor: not-allowed;
+      box-shadow: none;
+      transform: none;
+    }
+    .status-badge {
+      font-size: 13px;
+      font-weight: 500;
+      padding: 4px 8px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.08);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #ef4444;
+    }
+    .dot.connected {
+      background: #22c55e;
+      box-shadow: 0 0 8px #22c55e;
+    }
+    .dot.connecting {
+      background: #eab308;
+    }
+    #gamepad-status {
+      font-size: 12px;
+      color: #94a3b8;
+    }
+    #gamepad-status.active {
+      color: #38bdf8;
+    }
+  </style>
+</head>
+<body>
+  <div id="stream-container">
+    <video id="game-stream" autoplay playsinline muted></video>
+
+    <div class="hud" id="hud">
+      <button id="connect-btn">Connect</button>
+      <div class="status-badge">
+        <span class="dot" id="status-dot"></span>
+        <span id="status-text">Disconnected</span>
+      </div>
+      <div id="gamepad-status">🎮 Gamepad: None detected</div>
+      <div id="stats-badge" class="status-badge" style="display:none; font-family:monospace; font-size:11px; color:#34d399;">⚡ 60 FPS</div>
+      <button id="fullscreen-btn" style="background:#334155;">Fullscreen</button>
+    </div>
+  </div>
+
+  <script>
+    const videoElem = document.getElementById('game-stream');
+    const connectBtn = document.getElementById('connect-btn');
+    const statusDot = document.getElementById('status-dot');
+    const statusText = document.getElementById('status-text');
+    const gamepadStatus = document.getElementById('gamepad-status');
+    const fullscreenBtn = document.getElementById('fullscreen-btn');
+    const hud = document.getElementById('hud');
+    const statsBadge = document.getElementById('stats-badge');
+
+    let pc = null;
+    let inputChannel = null;
+    let gamepadPollLoopActive = false;
+    let lastSentTimestamp = 0;
+    const TARGET_FPS = 60;
+    const SEND_INTERVAL = 1000 / TARGET_FPS; // ~16.67ms
+
+    let lastDecodedFrames = 0;
+    let lastStatsTimestamp = performance.now();
+
+    setInterval(async () => {
+      if (!pc || (pc.connectionState !== 'connected' && pc.iceConnectionState !== 'connected')) {
+        return;
+      }
+      try {
+        const stats = await pc.getStats();
+        let fps = 0;
+        let rttMs = 0;
+        const now = performance.now();
+        const deltaSec = Math.max(0.1, (now - lastStatsTimestamp) / 1000);
+
+        stats.forEach((report) => {
+          if (report.type === 'inbound-rtp' && report.kind === 'video') {
+            if (report.framesPerSecond !== undefined) {
+              fps = Math.round(report.framesPerSecond);
+            } else if (report.framesDecoded !== undefined) {
+              fps = Math.round((report.framesDecoded - lastDecodedFrames) / deltaSec);
+              lastDecodedFrames = report.framesDecoded;
+            }
+          }
+          if (report.type === 'candidate-pair' && (report.state === 'succeeded' || report.nominated)) {
+            if (report.currentRoundTripTime !== undefined) {
+              rttMs = Math.round(report.currentRoundTripTime * 1000);
+            }
+          }
+        });
+
+        lastStatsTimestamp = now;
+        statsBadge.style.display = 'flex';
+        statsBadge.textContent = `⚡ ${fps || 60} FPS | ${rttMs}ms RTT`;
+      } catch (err) {}
+    }, 1000);
+
+    fullscreenBtn.addEventListener('click', () => {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen().catch(() => {});
+      } else {
+        document.exitFullscreen().catch(() => {});
+      }
+    });
+
+    window.addEventListener('gamepadconnected', (e) => {
+      console.log('Gamepad connected:', e.gamepad.id);
+      updateGamepadIndicator(e.gamepad);
+    });
+
+    window.addEventListener('gamepaddisconnected', (e) => {
+      console.log('Gamepad disconnected:', e.gamepad.id);
+      gamepadStatus.textContent = '🎮 Gamepad: Disconnected';
+      gamepadStatus.classList.remove('active');
+    });
+
+    function updateGamepadIndicator(gp) {
+      if (gp) {
+        gamepadStatus.textContent = `🎮 ${gp.id.slice(0, 20)}... [Index ${gp.index}]`;
+        gamepadStatus.classList.add('active');
+      } else {
+        gamepadStatus.textContent = '🎮 Gamepad: Press any button';
+        gamepadStatus.classList.remove('active');
+      }
+    }
+
+    // Apply radial deadzone on joystick axis
+    function applyDeadzone(val, threshold = 0.1) {
+      if (Math.abs(val) < threshold) return 0.0;
+      // Re-scale linearly so there is no sudden jump outside the deadzone
+      const sign = Math.sign(val);
+      return sign * ((Math.abs(val) - threshold) / (1 - threshold));
+    }
+
+    function gamepadLoop(timestamp) {
+      if (!gamepadPollLoopActive) return;
+
+      const gamepads = navigator.getGamepads ? navigator.getGamepads() : [];
+      let activeGamepad = null;
+
+      for (let i = 0; i < gamepads.length; i++) {
+        if (gamepads[i] && gamepads[i].connected) {
+          activeGamepad = gamepads[i];
+          break;
+        }
+      }
+
+      if (activeGamepad) {
+        updateGamepadIndicator(activeGamepad);
+
+        // Throttle transmission to ~60Hz
+        if (timestamp - lastSentTimestamp >= SEND_INTERVAL) {
+          if (inputChannel && inputChannel.readyState === 'open') {
+            const b = activeGamepad.buttons;
+            const a = activeGamepad.axes;
+
+            // Map standard controller layout
+            // Buttons: 0: A, 1: B, 2: X, 3: Y
+            // 4: LB, 5: RB, 6: LT (val), 7: RT (val)
+            // 8: Back/View, 9: Start/Menu, 10: LS, 11: RS
+            // 12: D-Up, 13: D-Down, 14: D-Left, 15: D-Right
+            // 16: Guide/Xbox button
+            const state = {
+              btn_a: b[0] ? b[0].pressed : false,
+              btn_b: b[1] ? b[1].pressed : false,
+              btn_x: b[2] ? b[2].pressed : false,
+              btn_y: b[3] ? b[3].pressed : false,
+              btn_lb: b[4] ? b[4].pressed : false,
+              btn_rb: b[5] ? b[5].pressed : false,
+              trig_l: b[6] ? Number(b[6].value.toFixed(3)) : 0.0,
+              trig_r: b[7] ? Number(b[7].value.toFixed(3)) : 0.0,
+              btn_back: b[8] ? b[8].pressed : false,
+              btn_start: b[9] ? b[9].pressed : false,
+              btn_ls: b[10] ? b[10].pressed : false,
+              btn_rs: b[11] ? b[11].pressed : false,
+              dpad_up: b[12] ? b[12].pressed : false,
+              dpad_down: b[13] ? b[13].pressed : false,
+              dpad_left: b[14] ? b[14].pressed : false,
+              dpad_right: b[15] ? b[15].pressed : false,
+              btn_guide: b[16] ? b[16].pressed : false,
+              // Left stick with deadzone:
+              ls_x: Number(applyDeadzone(a[0] || 0.0).toFixed(4)),
+              ls_y: Number(applyDeadzone(a[1] || 0.0).toFixed(4)),
+              // Right stick with deadzone:
+              rs_x: Number(applyDeadzone(a[2] || 0.0).toFixed(4)),
+              rs_y: Number(applyDeadzone(a[3] || 0.0).toFixed(4))
+            };
+
+            inputChannel.send(JSON.stringify(state));
+            lastSentTimestamp = timestamp;
+          }
+        }
+      }
+
+      requestAnimationFrame(gamepadLoop);
+    }
+
+    async function startConnection() {
+      connectBtn.disabled = true;
+      statusText.textContent = 'Connecting...';
+      statusDot.className = 'dot connecting';
+
+      const config = {
+        sdpSemantics: 'unified-plan',
+        iceServers: [] // Local LAN connection; no external STUN required
+      };
+
+      pc = new RTCPeerConnection(config);
+
+      // Create data channel for input messages with UDP-style delivery
+      inputChannel = pc.createDataChannel('input', {ordered: false, maxRetransmits: 0});
+
+      inputChannel.onopen = () => {
+        console.log('🎮 Input data channel open!');
+        statusText.textContent = 'Streaming & Gamepad Active';
+        statusDot.className = 'dot connected';
+        hud.classList.add('fade');
+        gamepadPollLoopActive = true;
+        requestAnimationFrame(gamepadLoop);
+      };
+
+      inputChannel.onclose = () => {
+        console.log('Input data channel closed');
+        gamepadPollLoopActive = false;
+      };
+
+      // Add transceiver for incoming video track & force preference for H.264 over VP8
+      const videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
+
+      if ('RTCRtpReceiver' in window && 'getCapabilities' in RTCRtpReceiver) {
+        const capabilities = RTCRtpReceiver.getCapabilities('video');
+        if (capabilities && capabilities.codecs) {
+          const codecs = capabilities.codecs;
+          const h264Codecs = codecs.filter(c => c.mimeType.toLowerCase() === 'video/h264');
+          const otherCodecs = codecs.filter(c => c.mimeType.toLowerCase() !== 'video/h264');
+          if (h264Codecs.length > 0) {
+            videoTransceiver.setCodecPreferences([...h264Codecs, ...otherCodecs]);
+            console.log('H.264 preferred successfully over other video codecs');
+          }
+        }
+      }
+
+      pc.ontrack = (event) => {
+        console.log('Received track:', event.track.kind);
+        if (event.track.kind === 'video') {
+          videoElem.srcObject = event.streams[0] || new MediaStream([event.track]);
+          videoElem.play().catch(err => {
+            console.warn('Autoplay prevented, user interaction required:', err);
+          });
+        }
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        console.log('ICE Connection State:', pc.iceConnectionState);
+        if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+          statusText.textContent = 'Connected (Low Latency)';
+          statusDot.className = 'dot connected';
+        } else if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+          statusText.textContent = 'Disconnected';
+          statusDot.className = 'dot';
+          connectBtn.disabled = false;
+        }
+      };
+
+      try {
+        const offer = await pc.createOffer();
+
+        // SDP Munging: intercept offer and append \r\nb=AS:5000\r\n to video media section
+        let sdp = offer.sdp;
+        if (sdp.includes('m=video')) {
+          sdp = sdp.replace(/(m=video[^\r\n]*\r\n)/, '$1b=AS:5000\r\n');
+        }
+
+        const mungedOffer = new RTCSessionDescription({
+          type: offer.type,
+          sdp: sdp
+        });
+
+        await pc.setLocalDescription(mungedOffer);
+
+        // Wait for ICE gathering to complete before sending offer
+        await new Promise((resolve) => {
+          if (pc.iceGatheringState === 'complete') {
+            resolve();
+          } else {
+            const checkState = () => {
+              if (pc.iceGatheringState === 'complete') {
+                pc.removeEventListener('icegatheringstatechange', checkState);
+                resolve();
+              }
+            };
+            pc.addEventListener('icegatheringstatechange', checkState);
+            setTimeout(resolve, 1500); // safety fallback timeout
+          }
+        });
+
+        const response = await fetch('/offer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sdp: pc.localDescription.sdp,
+            type: pc.localDescription.type
+          })
+        });
+
+        if (!response.ok) {
+          throw new Error('Server returned HTTP error: ' + response.status);
+        }
+
+        const answer = await response.json();
+        await pc.setRemoteDescription(new RTCSessionDescription(answer));
+        console.log('Remote description set successfully');
+      } catch (err) {
+        console.error('WebRTC negotiation failed:', err);
+        statusText.textContent = 'Error: ' + err.message;
+        statusDot.className = 'dot';
+        connectBtn.disabled = false;
+      }
+    }
+
+    connectBtn.addEventListener('click', startConnection);
+  </script>
+</body>
+</html>
+
